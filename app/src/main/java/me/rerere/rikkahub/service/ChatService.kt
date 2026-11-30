@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
@@ -59,6 +60,7 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.event.AppEvent
 import me.rerere.rikkahub.data.event.AppEventBus
+import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
@@ -136,6 +138,7 @@ class ChatService(
     private val filesManager: FilesManager,
     private val folderRepository: FolderRepository,
     private val backgroundShellManager: BackgroundShellManager,
+    private val draftStore: ChatDraftStore,
 ) {
     /** 一次 agent 运行发给模型的消息，和回复要写进的节点 */
     private class ReplyTarget(val history: List<UIMessage>, val nodeId: Uuid) {
@@ -221,7 +224,6 @@ class ChatService(
     // 两个互相可调用的助手会因此无限往返。达到上限后那一轮不再提供委托工具。
     private val delegationContinuations = ConcurrentHashMap<Uuid, Int>()
 
-    // 错误状态
     private val _errors = MutableStateFlow<List<ChatError>>(emptyList())
     val errors: StateFlow<List<ChatError>> = _errors.asStateFlow()
 
@@ -245,9 +247,12 @@ class ChatService(
         _errors.value = emptyList()
     }
 
-    // 生成完成流
     private val _generationDoneFlow = MutableSharedFlow<Uuid>()
     val generationDoneFlow: SharedFlow<Uuid> = _generationDoneFlow.asSharedFlow()
+
+    // 会话被删除后发出，还开着这个会话的页面据此清空输入框（草稿和附件已经删掉了）
+    private val _conversationDeletedFlow = MutableSharedFlow<Uuid>(extraBufferCapacity = 16)
+    val conversationDeletedFlow: SharedFlow<Uuid> = _conversationDeletedFlow.asSharedFlow()
 
     fun cleanup() = runCatching { sessionManager.cleanup() }
 
@@ -342,6 +347,10 @@ class ChatService(
 
     // ---- 初始化对话 ----
 
+    /** 会话是否已经落库；内存里没有这个会话时按已落库处理 */
+    fun isConversationPersisted(conversationId: Uuid): Boolean =
+        sessionManager.snapshot().firstOrNull { it.id == conversationId }?.existsInDatabase ?: true
+
     suspend fun initializeConversation(conversationId: Uuid) {
         withLoadedSession(conversationId) { session ->
             settingsStore.selectAssistant(session.state.value.assistantId)
@@ -371,7 +380,7 @@ class ChatService(
         block(session)
     }
 
-    // 新建对话, 并添加预设消息
+    // 带上助手的预设消息
     private suspend fun newConversation(conversationId: Uuid): Conversation {
         val assistant = settingsStore.awaitLoaded().getCurrentAssistant()
         return Conversation.ofId(
@@ -1835,6 +1844,8 @@ class ChatService(
             }
         }
         sessionManager.removeIfIdle(session)
+        draftStore.discard(conversationId)
+        _conversationDeletedFlow.emit(conversationId)
         // 后台命令随会话一起终止, 撤销删除也不会恢复; 终止要等宽限期, 不阻塞删除
         appScope.launch { backgroundShellManager.killConversation(conversationId) }
     }
@@ -1913,7 +1924,6 @@ class ChatService(
 
                     if (messageText.isBlank()) return@withSession
 
-                    // Set loading state for translation
                     val loadingText = context.getString(R.string.translating)
                     session.update { it.withTranslation(message.id, loadingText) }
 
@@ -1922,14 +1932,12 @@ class ChatService(
                         sourceText = messageText,
                         targetLanguage = targetLanguage
                     ) { translatedText ->
-                        // Update translation field in real-time
                         session.update { it.withTranslation(message.id, translatedText) }
-                    }.collect { /* Final translation already handled in onStreamUpdate */ }
+                    }.collect()
 
                     session.flush()
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
-                    // Clear translation field on error
                     if (session.isInitialized) session.update { it.withTranslation(message.id, null) }
                     addError(e, conversationId, title = context.getString(R.string.error_title_translate_message))
                 }
@@ -2014,7 +2022,7 @@ class ChatService(
         deleteMessage(conversationId, message.id, failIfMissing = false)
     }
 
-    // 停止当前会话生成任务（不清理会话缓存）
+    // 不清理会话缓存
     suspend fun stopGeneration(conversationId: Uuid) {
         val session = sessionManager.get(conversationId) ?: return
         val jobs = synchronized(session) {
