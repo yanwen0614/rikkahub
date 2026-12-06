@@ -1228,7 +1228,7 @@ class ChatService(
             }
 
             val reason = checkNotNull(finishReason)
-            val finalMessageId = target.history.lastOrNull { it.role == MessageRole.ASSISTANT }?.id
+            val finalMessageId = session.state.value.currentMessages.lastOrNull { it.role == MessageRole.ASSISTANT }?.id
             // 等待审批时这一轮还没结束，标题、建议和记忆整理等审批之后再做
             if (reason !is AgentFinishReason.AwaitingApproval) {
                 sessionManager.launchWithSession(conversationId) { generateTitle(conversationId) }
